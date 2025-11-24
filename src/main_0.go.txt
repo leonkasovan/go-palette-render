@@ -1,0 +1,331 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"runtime"
+
+	"go-palette-render/packages/gl/v3.3-core/gl"
+	"go-palette-render/packages/glfw"
+)
+
+const (
+	width  = 640
+	height = 480
+)
+
+var (
+	currentPalette  = 0
+	paletteTextures []uint32
+)
+
+func init() {
+	// GLFW event handling must run on the main OS thread
+	runtime.LockOSThread()
+}
+
+func main() {
+	if err := glfw.Init(); err != nil {
+		log.Fatalln("failed to initialize glfw:", err)
+	}
+	defer glfw.Terminate()
+
+	glfw.WindowHint(glfw.Resizable, glfw.False)
+	glfw.WindowHint(glfw.ContextVersionMajor, 3)
+	glfw.WindowHint(glfw.ContextVersionMinor, 3)
+	glfw.WindowHint(glfw.OpenGLProfile, glfw.OpenGLCoreProfile)
+	glfw.WindowHint(glfw.OpenGLForwardCompatible, glfw.True)
+
+	window, err := glfw.CreateWindow(width, height, "Paletted Texture Demo", nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	window.MakeContextCurrent()
+
+	// Initialize Glow
+	if err := gl.Init(); err != nil {
+		panic(err)
+	}
+
+	version := gl.GoStr(gl.GetString(gl.VERSION))
+	fmt.Println("OpenGL version", version)
+
+	// Configure global settings
+	gl.Enable(gl.BLEND)
+	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+
+	// Create the main texture and palettes
+	mainTexture := createMainTexture()
+	paletteTextures = createPalettes()
+
+	// Set up shaders
+	program := initShaders()
+
+	// Set up vertex data
+	vao := setupVertexData()
+
+	// Set texture units
+	gl.UseProgram(program)
+	mainTexLoc := gl.GetUniformLocation(program, gl.Str("mainTexture\x00"))
+	paletteTexLoc := gl.GetUniformLocation(program, gl.Str("paletteTexture\x00"))
+	gl.Uniform1i(mainTexLoc, 0)
+	gl.Uniform1i(paletteTexLoc, 1)
+
+	// Set up input callbacks
+	window.SetKeyCallback(keyCallback)
+
+	for !window.ShouldClose() {
+		gl.ClearColor(0.2, 0.2, 0.2, 1.0)
+		gl.Clear(gl.COLOR_BUFFER_BIT)
+
+		// Bind textures
+		gl.ActiveTexture(gl.TEXTURE0)
+		gl.BindTexture(gl.TEXTURE_2D, mainTexture)
+		gl.ActiveTexture(gl.TEXTURE1)
+		gl.BindTexture(gl.TEXTURE_2D, paletteTextures[currentPalette])
+
+		// Render
+		gl.UseProgram(program)
+		gl.BindVertexArray(vao)
+		gl.DrawArrays(gl.TRIANGLES, 0, 6)
+
+		window.SwapBuffers()
+		glfw.PollEvents()
+	}
+}
+
+func createMainTexture() uint32 {
+	var texture uint32
+	gl.GenTextures(1, &texture)
+	gl.BindTexture(gl.TEXTURE_2D, texture)
+
+	// Create 256x256 R8 texture with gradual horizontal values
+	data := make([]byte, 256*256)
+	for y := 0; y < 256; y++ {
+		for x := 0; x < 256; x++ {
+			data[y*256+x] = byte(x) // Gradual horizontal gradient
+		}
+	}
+
+	gl.TexImage2D(gl.TEXTURE_2D, 0, gl.R8, 256, 256, 0, gl.RED, gl.UNSIGNED_BYTE, gl.Ptr(data))
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+
+	return texture
+}
+
+func createPalettes() []uint32 {
+	palettes := make([]uint32, 6)
+
+	for i := 0; i < len(palettes); i++ {
+		var texture uint32
+		gl.GenTextures(1, &texture)
+		gl.BindTexture(gl.TEXTURE_2D, texture)
+
+		data := make([]byte, 256*4) // RGBA
+
+		switch i {
+		case 0: // Gradual red
+			for j := 0; j < 256; j++ {
+				data[j*4] = byte(j) // R
+				data[j*4+1] = 0     // G
+				data[j*4+2] = 0     // B
+				data[j*4+3] = 255   // A
+			}
+		case 1: // Gradual green
+			for j := 0; j < 256; j++ {
+				data[j*4] = 0         // R
+				data[j*4+1] = byte(j) // G
+				data[j*4+2] = 0       // B
+				data[j*4+3] = 255     // A
+			}
+		case 2: // Gradual yellow (red + green)
+			for j := 0; j < 256; j++ {
+				data[j*4] = byte(j)   // R
+				data[j*4+1] = byte(j) // G
+				data[j*4+2] = 0       // B
+				data[j*4+3] = 255     // A
+			}
+		case 3: // Purple (red + blue)
+			for j := 0; j < 256; j++ {
+				data[j*4] = byte(j)   // R
+				data[j*4+1] = 0       // G
+				data[j*4+2] = byte(j) // B
+				data[j*4+3] = 255     // A
+			}
+		case 4: // Cyan (green + blue)
+			for j := 0; j < 256; j++ {
+				data[j*4] = 0         // R
+				data[j*4+1] = byte(j) // G
+				data[j*4+2] = byte(j) // B
+				data[j*4+3] = 255     // A
+			}
+		case 5: // Rainbow effect
+			for j := 0; j < 256; j++ {
+				// Create a rainbow effect by splitting the spectrum
+				if j < 64 {
+					// Red to Yellow
+					data[j*4] = 255           // R
+					data[j*4+1] = byte(j * 4) // G
+					data[j*4+2] = 0           // B
+				} else if j < 128 {
+					// Yellow to Green
+					data[j*4] = byte(255 - (j-64)*4) // R
+					data[j*4+1] = 255                // G
+					data[j*4+2] = 0                  // B
+				} else if j < 192 {
+					// Green to Cyan
+					data[j*4] = 0                     // R
+					data[j*4+1] = 255                 // G
+					data[j*4+2] = byte((j - 128) * 4) // B
+				} else {
+					// Cyan to Blue
+					data[j*4] = 0                       // R
+					data[j*4+1] = byte(255 - (j-192)*4) // G
+					data[j*4+2] = 255                   // B
+				}
+				data[j*4+3] = 255 // A
+			}
+		}
+
+		gl.TexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, gl.Ptr(data))
+		gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+		gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+		gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+		gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+
+		palettes[i] = texture
+	}
+
+	return palettes
+}
+
+func initShaders() uint32 {
+	vertexShaderSource := `#version 330 core
+layout (location = 0) in vec2 aPos;
+layout (location = 1) in vec2 aTexCoord;
+
+out vec2 TexCoord;
+
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    TexCoord = aTexCoord;
+}` + "\x00"
+
+	fragmentShaderSource := `#version 330 core
+in vec2 TexCoord;
+out vec4 FragColor;
+
+uniform sampler2D mainTexture;
+uniform sampler2D paletteTexture;
+
+void main() {
+    // Sample the index from the main texture
+    float index = texture(mainTexture, TexCoord).r;
+
+    // Convert index to texture coordinate for palette lookup
+    vec2 paletteCoord = vec2(index, 0.0);
+
+    // Look up the color in the palette texture
+    FragColor = texture(paletteTexture, paletteCoord);
+}` + "\x00"
+
+	vertexShader, err := compileShader(vertexShaderSource, gl.VERTEX_SHADER)
+	if err != nil {
+		panic(err)
+	}
+
+	fragmentShader, err := compileShader(fragmentShaderSource, gl.FRAGMENT_SHADER)
+	if err != nil {
+		panic(err)
+	}
+
+	program := gl.CreateProgram()
+	gl.AttachShader(program, vertexShader)
+	gl.AttachShader(program, fragmentShader)
+	gl.LinkProgram(program)
+
+	var status int32
+	gl.GetProgramiv(program, gl.LINK_STATUS, &status)
+	if status == gl.FALSE {
+		var logLength int32
+		gl.GetProgramiv(program, gl.INFO_LOG_LENGTH, &logLength)
+		log := make([]byte, logLength)
+		gl.GetProgramInfoLog(program, logLength, nil, &log[0])
+		panic(fmt.Sprintf("failed to link program: %s", string(log)))
+	}
+
+	gl.DeleteShader(vertexShader)
+	gl.DeleteShader(fragmentShader)
+
+	return program
+}
+
+func compileShader(source string, shaderType uint32) (uint32, error) {
+	shader := gl.CreateShader(shaderType)
+	csources, free := gl.Strs(source)
+	gl.ShaderSource(shader, 1, csources, nil)
+	free()
+	gl.CompileShader(shader)
+
+	var status int32
+	gl.GetShaderiv(shader, gl.COMPILE_STATUS, &status)
+	if status == gl.FALSE {
+		var logLength int32
+		gl.GetShaderiv(shader, gl.INFO_LOG_LENGTH, &logLength)
+		log := make([]byte, logLength)
+		gl.GetShaderInfoLog(shader, logLength, nil, &log[0])
+		return 0, fmt.Errorf("failed to compile %v: %v", source, string(log))
+	}
+
+	return shader, nil
+}
+
+func setupVertexData() uint32 {
+	// Vertex data for a quad covering the center of the screen
+	vertices := []float32{
+		// positions   // texture coords
+		-0.5, -0.5, 0.0, 0.0,
+		0.5, -0.5, 1.0, 0.0,
+		0.5, 0.5, 1.0, 1.0,
+
+		-0.5, -0.5, 0.0, 0.0,
+		0.5, 0.5, 1.0, 1.0,
+		-0.5, 0.5, 0.0, 1.0,
+	}
+
+	var vao, vbo uint32
+	gl.GenVertexArrays(1, &vao)
+	gl.GenBuffers(1, &vbo)
+
+	gl.BindVertexArray(vao)
+	gl.BindBuffer(gl.ARRAY_BUFFER, vbo)
+	gl.BufferData(gl.ARRAY_BUFFER, len(vertices)*4, gl.Ptr(vertices), gl.STATIC_DRAW)
+
+	// Position attribute
+	gl.VertexAttribPointer(0, 2, gl.FLOAT, false, 4*4, gl.PtrOffset(0))
+	gl.EnableVertexAttribArray(0)
+
+	// Texture coordinate attribute
+	gl.VertexAttribPointer(1, 2, gl.FLOAT, false, 4*4, gl.PtrOffset(2*4))
+	gl.EnableVertexAttribArray(1)
+
+	return vao
+}
+
+func keyCallback(window *glfw.Window, key glfw.Key, scancode int, action glfw.Action, mods glfw.ModifierKey) {
+	if action == glfw.Press {
+		switch key {
+		case glfw.KeyEscape:
+			window.SetShouldClose(true)
+		case glfw.KeyLeft:
+			currentPalette = (currentPalette - 1 + len(paletteTextures)) % len(paletteTextures)
+			fmt.Printf("Switched to palette %d\n", currentPalette)
+		case glfw.KeyRight:
+			currentPalette = (currentPalette + 1) % len(paletteTextures)
+			fmt.Printf("Switched to palette %d\n", currentPalette)
+		}
+	}
+}
